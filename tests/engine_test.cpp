@@ -3,11 +3,14 @@
 // the result is compared with what should have come out.
 //
 // Time is simulated, so a minute of audio takes a moment to run.
+#include <winsock2.h>
+
 #include "effect.h"
 #include "graph.h"
 #include "rnnoise.h"
 #include "source_buffer.h"
 #include "source_reader.h"
+#include "usbip_server.h"
 
 #include <algorithm>
 #include <cmath>
@@ -578,6 +581,56 @@ void testEffectsDoTheirJob() {
     }
 }
 
+// Asks the server for a device as usbip-win2 does. Returns the status it
+// answers with (-1: no answer); the connection is left open in `socket`.
+int importDevice(int port, const char* busId, SOCKET& socket) {
+    socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in address = {};
+    address.sin_family = AF_INET;
+    address.sin_port = htons((u_short)port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(socket, (sockaddr*)&address, sizeof(address)) != 0) return -1;
+    char request[40] = {0x01, 0x11, (char)0x80, 0x03};  // version, OP_REQ_IMPORT, status, bus id
+    snprintf(request + 8, 32, "%s", busId);
+    send(socket, request, sizeof(request), 0);
+    unsigned char answer[8];
+    for (int got = 0; got < 8;) {
+        const int n = recv(socket, (char*)answer + got, 8 - got, 0);
+        if (n <= 0) return -1;
+        got += n;
+    }
+    return answer[4] << 24 | answer[5] << 16 | answer[6] << 8 | answer[7];
+}
+
+void testOneConnectionPerDevice() {
+    printf("a Wolfe device is given to Windows only once\n");
+    constexpr int kPort = 32419;  // not the one a running Wolfe uses
+    auto device = std::make_shared<UsbIpDevice>();
+    device->busId = "1-1";
+    device->name = "Test";
+    device->serial = "WTEST";
+    device->timeline = std::make_shared<FrameTimeline>();
+    device->clock = std::make_shared<GraphClock>();
+
+    UsbIpServer server;
+    std::string error;
+    const bool started = server.start(kPort, &error);
+    expect(started, "the server starts");
+    if (!started) return;
+    SOCKET first, second, third, unknown;
+    expect(importDevice(kPort, "1-1", unknown) == 1, "a device not offered yet is not available");
+    server.add(device);
+    expect(importDevice(kPort, "1-1", first) == 0, "the first connection gets the device");
+    expect(importDevice(kPort, "1-1", second) == 2, "a second one is told it is busy");
+    expect(device->connected, "the first one keeps it");
+    closesocket(first);
+    for (int i = 0; i < 300 && device->connected; i++) Sleep(10);
+    expect(!device->connected, "it is free once the first one ends");
+    expect(importDevice(kPort, "1-1", third) == 0, "and can be had again");
+    for (SOCKET socket : {second, third, unknown}) closesocket(socket);
+    server.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -596,6 +649,7 @@ int main() {
     testMute();
     testEffectsStayBounded();
     testEffectsDoTheirJob();
+    testOneConnectionPerDevice();
     printf(g_failures ? "\n%d check(s) FAILED\n" : "\nall checks passed\n", g_failures);
     return g_failures ? 1 : 0;
 }

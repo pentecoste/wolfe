@@ -124,6 +124,7 @@ public:
     const std::shared_ptr<UsbIpDevice>& usb() const { return usb_; }
 
     // Keeper thread only.
+    bool offered = false;      // the server has it
     int port = 0;              // where usbip-win2 has it plugged in; 0: not attached
     double attachedAt = 0;     // when it was attached, to give it time to connect
     double nextAttempt = 0;
@@ -155,8 +156,18 @@ struct VirtualDevices::Impl {
         if (usbip.empty()) usbip = findUsbip();
         if (usbip.empty()) return "usbip-win2 is not installed: Wolfe's own devices need it";
         const std::wstring arguments = L"--tcp-port " + std::to_wstring(port) + L" attach -r 127.0.0.1 -b " +
-                                       toWide(device.usb()->busId) + L" --once --terse";
-        const ProgramResult result = runProgram(usbip, arguments);
+                                       toWide(device.usb()->busId);
+        // A device whose connection was lost (Wolfe was ended without detaching
+        // it, as when Windows shuts down) is attached again by usbip-win2 on its
+        // own, some time later, and attaching with --once does not call that
+        // off. Windows would have the device twice, so it is called off first,
+        // and only then can the device be had from the server.
+        runProgram(usbip, arguments + L" --stop");
+        if (!device.offered) {
+            server.add(device.usb());
+            device.offered = true;
+        }
+        const ProgramResult result = runProgram(usbip, arguments + L" --once --terse");
         if (!result.ran) return "usbip-win2 could not be started";
         const int pluggedIn = atoi(result.output.c_str());
         if (result.exitCode != 0 || pluggedIn <= 0) return "usbip-win2 could not attach it: " + firstLine(result.output);
@@ -259,7 +270,6 @@ VirtualDevices::~VirtualDevices() {
 std::shared_ptr<VirtualDevice> VirtualDevices::add(const VirtualDeviceSpec& spec) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto device = std::make_shared<Device>(spec, impl_->freeBusId(), impl_->clock);
-    impl_->server.add(device->usb());
     impl_->devices.push_back(device);
     impl_->wake.notify_all();
     return device;
