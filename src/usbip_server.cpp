@@ -72,6 +72,8 @@ constexpr DWORD kWatchMs = 250;
 
 constexpr uint32_t kSpeedHigh = 3;  // in USB/IP's numbering
 constexpr int32_t kEPIPE = -32, kECONNRESET = -104;
+// Answers to a request to import a device.
+constexpr uint32_t kStatusOk = 0, kStatusNotAvailable = 1, kStatusBusy = 2;
 
 void add(std::vector<uint8_t>& out, std::initializer_list<int> bytes) {
     for (int b : bytes) out.push_back((uint8_t)b);
@@ -235,9 +237,8 @@ public:
     }
     ~Session() { CloseHandle(timer_); }
 
-    // Until the connection ends.
+    // Until the connection ends. The device is marked connected already.
     void run() {
-        device_->connected = true;
         logLine("Wolfe device \"%s\": connected", device_->name.c_str());
         std::thread clock([this] { clockMain(); });
         std::thread watch([this] { watchMain(); });
@@ -733,13 +734,20 @@ struct UsbIpServer::Impl {
             if (found != devices.end()) device = found->second;
             connection.busId = busId;
         }
+        // One connection at a time: with two, Windows has the device twice, and
+        // what is played on one is cut up by the other's silence. usbip-win2
+        // stops asking when it is told that a device it has is busy.
+        uint32_t status = kStatusOk;
+        if (!device) status = kStatusNotAvailable;
+        else if (device->connected.exchange(true)) status = kStatusBusy;
         std::vector<uint8_t> out;
         put16(out, version);
         put16(out, 0x0003);
-        put32(out, device ? 0 : 1);
-        if (device) putDevice(out, *device);
+        put32(out, status);
+        if (status == kStatusOk) putDevice(out, *device);
         sendAll(connection.socket, out);
-        if (device) Session(connection.socket, device).run();
+        if (status == kStatusOk) Session(connection.socket, device).run();
+        else if (status == kStatusBusy) logLine("Wolfe device \"%s\": refused a second connection", device->name.c_str());
     }
 };
 
