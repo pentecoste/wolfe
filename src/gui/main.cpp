@@ -81,7 +81,7 @@ bool createGraphics(HWND window) {
     }
     if (FAILED(result)) return false;
     createTarget();
-    return true;
+    return g_target != nullptr;
 }
 
 void destroyGraphics() {
@@ -194,8 +194,13 @@ LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         case WM_SIZE:
             if (g_device && wParam != SIZE_MINIMIZED) {
                 releaseTarget();
-                g_swapChain->ResizeBuffers(0, LOWORD(lParam), HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0);
-                createTarget();
+                const HRESULT resized = g_swapChain->ResizeBuffers(0, LOWORD(lParam), HIWORD(lParam), DXGI_FORMAT_UNKNOWN, 0);
+                if (SUCCEEDED(resized)) createTarget();
+                // The main loop makes the graphics again.
+                if (!g_target) {
+                    logLine("window: nothing to draw on at %ux%u (resize 0x%08lX, device 0x%08lX)", LOWORD(lParam),
+                            HIWORD(lParam), (unsigned long)resized, (unsigned long)g_device->GetDeviceRemovedReason());
+                }
             }
             return 0;
         case WM_CLOSE:
@@ -367,6 +372,15 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int) {
             controller.setWatched(IsWindowVisible(window) && !IsIconic(window));
             controller.update(now);
             if (!IsWindowVisible(window) || IsIconic(window)) continue;
+            if (g_device && !g_target) {
+                // The window changed size and nothing could be drawn on at the
+                // new one: seen after the computer woke from sleep, when the
+                // window stayed white for good with the device still reported
+                // there. A new device and swap chain, as for a lost device.
+                logLine("window: making the graphics device again, to have something to draw on");
+                if (restartGraphics(window)) logLine("window: drawing again");
+                else logLine("window: no graphics device to be had yet, trying again every second");
+            }
             if (!g_device && now >= g_nextGraphicsTry) {
                 // The last device was lost and no new one could be had then.
                 if (createGraphics(window)) {
